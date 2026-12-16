@@ -1,0 +1,154 @@
+name: seal-build
+
+# Build and test activemq-broker 5.16.6. Upstream ActiveMQ 5.16.x has no GitHub
+# Actions CI (only a Jenkinsfile: JDK 1.8, Maven 3, `mvn install -DskipTests`
+# then `mvn -fae test`); this mirrors that Maven build on JDK 8 / Maven 3.9.4
+# and runs the modules' own surefire suites.
+#
+# Builds stop at `package` (plus an explicit `install:install` goal where a later
+# invocation needs the reactor jars): the root pom binds the ianal-maven-plugin
+# legal-files gate to the `verify` phase, and that plugin's skip has no CLI flag.
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Surefire -Dtest selector (empty = full suite)"
+        required: false
+        default: ""
+
+env:
+  MAVEN_VERSION: 3.9.4
+  MAVEN_OPTS: -Xmx2g
+  MVN_FLAGS: -B -V -e -ntp
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "8"
+          cache: maven
+      - name: Cache Maven distribution
+        id: mvn-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/apache-maven-${{ env.MAVEN_VERSION }}
+          key: maven-dist-${{ env.MAVEN_VERSION }}
+      - name: Install Maven
+        if: steps.mvn-cache.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL --retry 5 -o /tmp/maven.tgz \
+            https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/${MAVEN_VERSION}/apache-maven-${MAVEN_VERSION}-bin.tar.gz
+          tar -xzf /tmp/maven.tgz -C "$RUNNER_TEMP"
+      - name: Put Maven on PATH
+        run: echo "$RUNNER_TEMP/apache-maven-${MAVEN_VERSION}/bin" >> "$GITHUB_PATH"
+      - name: Build and test activemq-broker (and the modules it is built from)
+        env:
+          FILTER: ${{ inputs.test-filter }}
+        run: |
+          set -eo pipefail
+          set -f
+          if [ -n "$FILTER" ]; then
+            SEL="-Dtest=$FILTER -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false"
+          else
+            SEL=""
+          fi
+          # Full surefire suites of activemq-openwire-generator, activemq-client,
+          # activemq-openwire-legacy, activemq-jaas and activemq-broker.
+          mvn $MVN_FLAGS -fae package -pl activemq-broker -am $SEL
+      - name: Test summary
+        if: always()
+        env:
+          TEST_FILTER: ${{ inputs.test-filter }}
+        run: python3 .github/scripts/surefire_summary.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: activemq-broker-jars
+          path: |
+            activemq-broker/target/activemq-broker-5.16.6.jar
+            activemq-broker/target/activemq-broker-5.16.6-tests.jar
+          if-no-files-found: error
+
+  module-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [unit-tests, stomp, mqtt, amqp, modules]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "8"
+          cache: maven
+      - name: Cache Maven distribution
+        id: mvn-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/apache-maven-${{ env.MAVEN_VERSION }}
+          key: maven-dist-${{ env.MAVEN_VERSION }}
+      - name: Install Maven
+        if: steps.mvn-cache.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL --retry 5 -o /tmp/maven.tgz \
+            https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/${MAVEN_VERSION}/apache-maven-${MAVEN_VERSION}-bin.tar.gz
+          tar -xzf /tmp/maven.tgz -C "$RUNNER_TEMP"
+      - name: Put Maven on PATH
+        run: echo "$RUNNER_TEMP/apache-maven-${MAVEN_VERSION}/bin" >> "$GITHUB_PATH"
+      - name: Test
+        env:
+          SUITE: ${{ matrix.suite }}
+          FILTER: ${{ inputs.test-filter }}
+        run: |
+          set -eo pipefail
+          # No pathname expansion: surefire patterns are passed verbatim.
+          set -f
+          NOSPEC="-DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false"
+          case "$SUITE" in
+            unit-tests)
+              MODS=activemq-unit-tests
+              # activemq-unit-tests holds ~1400 broker test classes (~10 hours on
+              # Apache Jenkins); run the classes covering the broker/client paths
+              # the CVE fixes touch. Several listed classes are added by the later
+              # CVE patches and do not exist at the base; failIfNoSpecifiedTests=false
+              # lets this leg run before they exist.
+              TESTS=JmxCreateNCTest,BrokerServiceTest,DurableSyncNetworkBridgeTest,DurableSyncNetworkBridgeAuthTest,JmsTempDestinationTest,RequestReplyNoAdvisoryNetworkTest,TwoBrokerTempQueueAdvisoryTest,SimpleSecurityBrokerSystemTest,XARecoveryBrokerTest,AutoNIOSslTransportBrokerTest,AutoSslTransportBrokerTest,NIOSSLBasicTest,NIOSSLTransportBrokerTest,SslTransportBrokerTest,MBeanTest,AdvisoryTests,SecureDLQTest,ActiveMQMapMessageTest,ActiveMQMessageTest,ActiveMQObjectMessageTest,ActiveMQStreamMessageTest,ActiveMQTextMessageTest,AMQ3274Test,DurableSubscriptionUnsubscribeTest,AuthorizationMapTest,SimpleAuthorizationMapTest,LDAPAuthorizationMapTest,LDAPSecurityTest,LDAPAuthenticationTest,XBeanSecurityTest,XBeanSecurityWithGuestTest,XBeanSecurityWithGuestNoCredentialsOnlyTest,JDBCPersistenceAdapterTest,ActiveMQMessageFormatExceptionSelectorTest,MarshallingValidationInboundTest,MarshallingValidationJmxBrowseTest,FailedSubscriptionCleanupTest,DestinationAdminAuthzTest,NetworkBridgeNioSslTest,ProxyConnectorNioSslTest,TransportConnectionStateValidationTest,RemoveSubscriptionClientIdTest
+              ;;
+            stomp)
+              MODS=activemq-stomp
+              TESTS=StompTest,StompSslTest,StompNIOSSLTest,StompSslAuthTest,StompAutoSslTest,StompAutoNioSslTest,ProtocolConverterTest
+              ;;
+            mqtt)
+              MODS=activemq-mqtt
+              TESTS=MQTTTest,MQTTNIOSSLTest,MQTTAuthTest,MQTTAutoNioSslTest
+              ;;
+            amqp)
+              MODS=activemq-amqp
+              TESTS=JMSClientSslTest,JMSClientNioPlusSslTest,JMSInteroperabilityTest,JMSClientAutoNioPlusSslTest
+              ;;
+            modules)
+              # Modules whose main code / pom the CVE fixes also touch: full suites.
+              MODS=activemq-jdbc-store,activemq-spring,activemq-web
+              TESTS=""
+              ;;
+          esac
+          if [ -n "$FILTER" ]; then
+            SEL="-Dtest=$FILTER $NOSPEC"
+          elif [ -n "$TESTS" ]; then
+            SEL="-Dtest=$TESTS $NOSPEC"
+          else
+            SEL=""
+          fi
+          mvn $MVN_FLAGS package install:install -DskipTests -pl $MODS -am
+          mvn $MVN_FLAGS -fae test -pl $MODS $SEL
+      - name: Test summary
+        if: always()
+        env:
+          TEST_FILTER: ${{ inputs.test-filter }}
+        run: python3 .github/scripts/surefire_summary.py
